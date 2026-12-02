@@ -1,6 +1,7 @@
 .env
 model_state.json
 model_blacklist.json
+model_capabilities.json
 tool_dump.json
 mcp_hello.cjs
 node_modules/

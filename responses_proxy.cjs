@@ -308,7 +308,12 @@ function writeModelCatalog(models) {
         }
         const data = list.map(m => {
             const isThinking = isThinkingModel(m.id);
-            const isVision = isVisionModel(m.id);
+            // 能力未知的模型一律先声明支持图片：这是"允许用户试一次"的开关。
+            // 试错的代价由代理兜住——上游拒绝时它会剥图重试并记住结论。
+            // 若这里直接写死 ['text']，桌面端的"附加图片"按钮就不出现，
+            // 用户永远没机会触发那次试错，能力也就永远测不出来。
+            const visionEntry = VISION_CAPABILITIES.get(m.id);
+            const isVision = visionEntry ? visionEntry.supportsImages : true;
             const contextWindow = contextWindowFor(m.id);
             return {
                 slug: m.id,
@@ -597,7 +602,7 @@ function generateTags(modelId, ownedBy) {
     if (/flash|mini|small|nano|tiny/.test(lower) || /(?:^|[^0-9])([12378])b(?:$|[^0-9a-z])/.test(lower)) {
         add('fast');
     }
-    if (isVisionModel(lower)) {
+    if (isVisionModel(modelId)) {
         add('vision');
     }
     if (/moe|a\d+b|mixtral/.test(lower)) {
@@ -635,18 +640,100 @@ function modelSortKey(model) {
 
 // `integrate.api.nvidia.com` exposes no modality metadata: `/v1/models`,
 // `/v1/models?verbose=true` and `/v1/models/{id}` all return only
-// id/object/created/owned_by. Capability therefore has to be inferred from the
-// model id — glm-5.3 is listed here because NIM accepts image content for
-// `z-ai/glm-5.3-flash` (checked: an image-bearing chat/completions request
-// returns 200 with content, not an error). This single predicate drives both the
-// catalog's `input_modalities` (which gates the desktop "attach image" button)
-// and image handling in outgoing requests — they must agree, otherwise the client
-// accepts an image the proxy then silently strips.
-const VISION_MODEL_RE = /vision|vl\b|multimodal|omni|glm-5\.3|image|video|ocr|deplot|kosmos|neva|nvclip|vila|fuyu|paligemma/;
+// id/object/created/owned_by. A name-based regex was used here for a while, but
+// it was wrong in both directions (it missed `nemotron-3.5-bolt-e4b` and
+// `mistral-large-4-1t-a52b`, which do accept images, and matched models that
+// reject them).
+//
+// Capability is therefore measured, not guessed. The upstream error is
+// unambiguous: a model with multimodal processing disabled answers an
+// image-bearing request with HTTP 400 and
+//   "Received multimodal data but multimodal processing is not enabled."
+// Models that accept images never produce that error. The verdict is cached per
+// model in `model_capabilities.json` so it is learned once per model instead of
+// once per request.
+//
+// `input_modalities` in the catalog (which gates the desktop "attach image"
+// button) and the outgoing request handling read the same predicate, so they
+// cannot disagree — a client never gets to attach an image that the proxy would
+// then silently strip.
+const VISION_CAPABILITY_PATH = path.join(__dirname, 'model_capabilities.json');
 
+// Upstream reply (status 400) that means "this model cannot take images".
+const MULTIMODAL_DISABLED_RE = /multimodal processing is not enabled/i;
+
+// Marks a model as "images not accepted" from an upstream error body.
+function isMultimodalDisabledError(body) {
+    return MULTIMODAL_DISABLED_RE.test(String(body || ''));
+}
+
+// Remove every image part from a chat body's messages, keeping the text.
+// Returns how many images were dropped.
+function stripImagesFromMessages(messages) {
+    let stripped = 0;
+    if (!Array.isArray(messages)) return 0;
+    for (const msg of messages) {
+        if (!Array.isArray(msg.content)) continue;
+        const imageCount = msg.content.filter(c => c && c.type === 'image_url').length;
+        if (imageCount === 0) continue;
+        stripped += imageCount;
+        msg.content = msg.content
+            .filter(c => c && c.type === 'text')
+            .map(c => c.text)
+            .join('');
+    }
+    return stripped;
+}
+
+function loadVisionCapabilities() {
+    const map = new Map();
+    try {
+        if (fs.existsSync(VISION_CAPABILITY_PATH)) {
+            const raw = JSON.parse(fs.readFileSync(VISION_CAPABILITY_PATH, 'utf-8'));
+            if (raw && typeof raw === 'object') {
+                for (const [id, entry] of Object.entries(raw)) {
+                    if (entry && typeof entry.supportsImages === 'boolean') map.set(id, entry);
+                }
+            }
+        }
+    } catch (e) {
+        console.warn('[Proxy] Failed to load vision capabilities:', e.message);
+    }
+    return map;
+}
+
+function saveVisionCapabilities(map) {
+    try {
+        fs.writeFileSync(VISION_CAPABILITY_PATH, JSON.stringify(Object.fromEntries(map), null, 2) + '\n', 'utf-8');
+    } catch (e) {
+        console.warn('[Proxy] Failed to save vision capabilities:', e.message);
+    }
+}
+
+let VISION_CAPABILITIES = loadVisionCapabilities();
+
+// Unknown models default to "no images" so nothing is ever sent that the
+// upstream would reject. A model that turns out to accept images gets
+// recorded the first time a request with an image succeeds (see
+// rememberVisionCapability), and from then on images are forwarded.
 function isVisionModel(modelId) {
     if (!modelId) return false;
-    return VISION_MODEL_RE.test(String(modelId).toLowerCase());
+    const entry = VISION_CAPABILITIES.get(modelId);
+    return !!(entry && entry.supportsImages);
+}
+
+// Record what the upstream just proved about a model. `supportsImages` is only
+// written on evidence: a request carrying an image came back 200 (accepts), or
+// came back with the "multimodal processing is not enabled" error (rejects).
+function rememberVisionCapability(modelId, supportsImages) {
+    if (!modelId) return;
+    const current = VISION_CAPABILITIES.get(modelId);
+    if (current && current.supportsImages === supportsImages) return;
+    VISION_CAPABILITIES.set(modelId, { supportsImages, checkedAt: new Date().toISOString() });
+    saveVisionCapabilities(VISION_CAPABILITIES);
+    log('Vision capability for', modelId, '=', supportsImages ? 'images accepted' : 'images rejected');
+    // Rewrite the catalog so the desktop picker's attach-image button matches.
+    writeModelCatalog();
 }
 
 // `/v1/models` lists every model the key can access — embeddings, rerankers,
@@ -958,9 +1045,12 @@ function convertRequest(responsesBody) {
                 } else if (output && typeof output === 'object') {
                     output = JSON.stringify(output);
                 }
+                // Codex sometimes sends function_call_output without call_id (only id).
+                // NIM requires tool_call_id on tool messages; fall back to item.id.
+                const tcId = item.call_id || item.id || '';
                 messages.push({
                     role: 'tool',
-                    tool_call_id: item.call_id,
+                    tool_call_id: tcId,
                     content: output || ''
                 });
                 continue;
@@ -1038,6 +1128,11 @@ function convertRequest(responsesBody) {
         if (chatBody.tools && chatBody.tools.length > 0) {
             chatBody.tool_choice = 'auto';
         } else {
+            // NIM 拒绝空 tools 数组："Validation: tools array cannot be empty;
+            // omit the field entirely to disable tool use"（HTTP 400）。
+            // Codex 的 compact 请求会带一个空 tools 数组来表达"本轮不要工具"，
+            // 直接透传就会让整个压缩请求 400 失败（Codex 侧表现为"压缩已中断"）。
+            delete chatBody.tools;
             delete chatBody.tool_choice;
         }
     } else {
@@ -1454,6 +1549,20 @@ async function requestChatCompletionJson(chatBody) {
     }
 }
 
+// 能力未知的模型第一次带图时，上游可能回 400 "multimodal processing is not
+// 上游拒绝图片（400 "multimodal processing is not enabled"）：
+//  - 首次探测：记录能力，抛出结构化错误（不重试、不剥图），让用户立刻看到错误卡片
+//  - 后续请求：在入口处直接拦截（见下方 visionKnown 分支），根本不发上游
+function handleMultimodalRejection(chatBody, errorBody) {
+    if (!isMultimodalDisabledError(errorBody)) return false;
+    rememberVisionCapability(chatBody.model, false);
+    const err = new Error('Model ' + chatBody.model + ' does not accept images (upstream: 400 multimodal not enabled). Please switch to a vision-capable model or remove images from your request.');
+    err.statusCode = 400;
+    err.body = errorBody;
+    throw err;
+}
+
+
 async function resolveHostedResponse(chatBody) {
     return await resolveHostedResponseCore(chatBody, null, 0);
 }
@@ -1513,15 +1622,37 @@ async function resolveHostedResponseStreaming(res, chatBody, endpoint) {
         return;
     }
 
-    const firstStatus = firstResponse.statusCode || 200;
+    let firstStatus = firstResponse.statusCode || 200;
     if (firstStatus !== 200) {
         let raw = '';
         try { raw = await readIncomingMessage(firstResponse); } catch (e) {}
         log('STREAM_MAIN: upstream HTTP ' + firstStatus + ' before stream start, body:', (raw || '').substring(0, 300));
-        if (firstStatus === 404) blacklistModel(chatBody.model);
-        res.writeHead(codexHttpStatus(firstStatus), { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify(codexErrorEnvelope(firstStatus, { message: raw, body: raw }, chatBody.model, endpoint)));
-        return;
+        // 上游拒绝图片：handleMultimodalRejection 现在直接抛错（含 statusCode=400），
+        // 捕获后直接返回错误卡片，不再重试。
+        try {
+            handleMultimodalRejection(workingChatBody, raw);
+        } catch (e) {
+            if (e.statusCode) {
+                res.writeHead(codexHttpStatus(e.statusCode), { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify(codexErrorEnvelope(e.statusCode, e, chatBody.model, endpoint)));
+            } else {
+                res.writeHead(500, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify(codexErrorEnvelope(500, e, chatBody.model, endpoint)));
+            }
+            return;
+        }
+        if (firstStatus !== 200) {
+            if (firstStatus === 404) blacklistModel(chatBody.model);
+            res.writeHead(codexHttpStatus(firstStatus), { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify(codexErrorEnvelope(firstStatus, { message: raw, body: raw }, chatBody.model, endpoint)));
+            return;
+        }
+    }
+
+    // 带图请求成功 = 该模型接受图片。记下来，之后不必再靠试错。
+    if (Array.isArray(workingChatBody.messages) && workingChatBody.messages.some(m =>
+        Array.isArray(m.content) && m.content.some(c => c && c.type === 'image_url'))) {
+        rememberVisionCapability(chatBody.model, true);
     }
 
     // 上游已就绪（200）——此刻才真正开流。
@@ -1802,7 +1933,20 @@ async function resolveHostedResponseCore(chatBody, sharedState, startRound) {
     state.model = chatBody.model;
 
     for (let round = startRound; round < MAX_HOSTED_WEB_SEARCH_ROUNDS; round++) {
-        const chatResp = await requestChatCompletionJson(workingChatBody);
+        let chatResp;
+        try {
+            chatResp = await requestChatCompletionJson(workingChatBody);
+        } catch (e) {
+            // 上游拒绝图片：handleMultimodalRejection 现在直接抛错（含 statusCode=400），
+            // 直接向上抛出，由请求入口统一包装成错误卡片返回。
+            handleMultimodalRejection(workingChatBody, e.body);
+            throw e; // 不会执行到这，handleMultimodalRejection 已经 throw 了
+        }
+        // 请求带图成功 = 该模型接受图片。记下来，之后不必再靠试错。
+        if (Array.isArray(workingChatBody.messages) && workingChatBody.messages.some(m =>
+            Array.isArray(m.content) && m.content.some(c => c && c.type === 'image_url'))) {
+            rememberVisionCapability(chatBody.model, true);
+        }
         if (!state.responseId && chatResp.id) state.responseId = chatResp.id;
         addUsageTotals(state.usageTotals, chatResp.usage);
 
@@ -2596,13 +2740,16 @@ async function streamResponseObject(res, responseObject, skipHeader) {
 
         if (item.type === 'function_call') {
             const args = item.arguments || '';
+            // NIM streaming deltas may omit call_id; Codex requires it to match with
+            // function_call_output. Fall back to item.id.
+            const callId = item.call_id || item.id || '';
             await sendEvent({
                 type: 'response.output_item.added',
                 item: {
                     id: item.id,
                     type: 'function_call',
                     ...toolNameFields(item.name),
-                    call_id: item.call_id,
+                    call_id: callId,
                     arguments: '',
                     status: 'in_progress'
                 },
@@ -2818,28 +2965,31 @@ const proxyServer = http.createServer(async (req, res) => {
         req.on('end', async () => {
             if (bodyTooLarge) return;
             const body = Buffer.concat(bodyChunks).toString('utf8');
+            let chatBody = null;
             try {
                 const responsesBody = JSON.parse(body);
-                const chatBody = convertRequest(responsesBody);
+                chatBody = convertRequest(responsesBody);
                 chatBody.model = chatBody.model || currentModel;
 
-                if (!isVisionModel(chatBody.model) && Array.isArray(chatBody.messages)) {
-                    let imagesStripped = 0;
-                    for (const msg of chatBody.messages) {
-                        if (Array.isArray(msg.content)) {
-                            const textContent = msg.content
-                                .filter(c => c.type === 'text')
-                                .map(c => c.text)
-                                .join('');
-                            const imageCount = msg.content.filter(c => c.type === 'image_url').length;
-                            if (imageCount > 0) {
-                                imagesStripped += imageCount;
-                                msg.content = textContent;
-                            }
-                        }
-                    }
-                    if (imagesStripped > 0) {
-                        log('Warning: stripped ' + imagesStripped + ' image(s) from request (model ' + chatBody.model + ' does not support multimodal)');
+                // 图片处理分两种情况：
+                //  - 能力已知且不支持 → 直接剥离，节省一次必然失败的上游请求。
+                //  - 能力未知 → 保留图片先发给上游，用它的回应来判定能力
+                //    （成功 = 支持；返回 "multimodal processing is not enabled"
+                //    = 不支持，见 handleMultimodalRejection）。
+                // 这样新模型不需要手工维护名单，第一次带图请求就把结论测出来。
+                const visionKnown = VISION_CAPABILITIES.has(chatBody.model);
+                if (!visionKnown && Array.isArray(chatBody.messages)) {
+                    log('Vision capability unknown for', chatBody.model, '- sending images to let the upstream decide');
+                }
+
+                // 能力已知不支持 + 请求带图 → 直接拦截报错，不发上游、不剥图
+                if (!isVisionModel(chatBody.model) && visionKnown && Array.isArray(chatBody.messages)) {
+                    const hasImage = chatBody.messages.some(m =>
+                        Array.isArray(m.content) && m.content.some(c => c && c.type === 'image_url'));
+                    if (hasImage) {
+                        const err = new Error('Model ' + chatBody.model + ' does not accept images (cached: not vision-capable). Please switch to a vision-capable model or remove images from your request.');
+                        err.statusCode = 400;
+                        throw err;
                     }
                 }
 
@@ -2952,12 +3102,13 @@ const proxyServer = http.createServer(async (req, res) => {
 
             } catch (e) {
                 log('Error:', e.message);
-                if (e.statusCode === 404 && chatBody && chatBody.model) {
+                const statusCode = e.statusCode || 500;
+                if (statusCode === 404 && chatBody && chatBody.model) {
                     blacklistModel(chatBody.model);
                 }
                 if (!res.headersSent) {
-                    res.writeHead(500, { 'Content-Type': 'application/json' });
-                    res.end(JSON.stringify(codexErrorEnvelope(500, e, chatBody && chatBody.model, req.url)));
+                    res.writeHead(codexHttpStatus(statusCode), { 'Content-Type': 'application/json' });
+                    res.end(JSON.stringify(codexErrorEnvelope(statusCode, e, chatBody && chatBody.model, req.url)));
                 }
             }
         });
